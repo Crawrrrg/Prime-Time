@@ -1,21 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ArrowDown,
-  ArrowLeft,
-  ArrowRight,
-  ArrowUp,
   Download,
-  Radio,
-  RotateCcw,
-  RotateCw,
+  Pause,
   Volume2,
   VolumeX,
+  Wrench,
 } from 'lucide-react';
-import { CombatControls } from './components/CombatControls';
-import { FrankensteinWeaponPanel } from './components/FrankensteinWeaponPanel';
+import { CombatOverlay } from './components/CombatOverlay';
+import { CombatVictoryScreen } from './components/CombatVictoryScreen';
+import { ExplorationOverlay } from './components/ExplorationOverlay';
 import { HoldingCell } from './components/HoldingCell';
 import { JailbreakSequence } from './components/JailbreakSequence';
 import { MiniMap } from './components/MiniMap';
+import { PauseMenuModal } from './components/PauseMenuModal';
 import {
   BIOME_META,
   ENEMY_DEFINITIONS,
@@ -28,6 +25,7 @@ import {
   BroadcastLogEntry,
   CardinalDir,
   CombatState,
+  CombatVictorySummary,
   CrowdMood,
   FieldToolItem,
   GamePhase,
@@ -53,6 +51,7 @@ import {
 import { renderFirstPersonDungeon, renderPunchOutCombat } from './utils/renderer';
 
 const STORAGE_KEY = 'pttm_meta_v1';
+const CARRIED_STORAGE_KEY = 'pttm_carried_v1';
 
 const DEFAULT_BUFFS: ActiveRunBuffs = {
   pasteEaten: false,
@@ -110,7 +109,13 @@ export default function App() {
 
   // Holding Cell pre-run state
   const [cellActionTaken, setCellActionTaken] = useState<'NONE' | 'BESTIARY' | 'RATIONS' | 'MEDITATE'>('NONE');
-  const [carriedParts, setCarriedParts] = useState<MonsterPart[]>([]);
+  const [carriedParts, setCarriedParts] = useState<MonsterPart[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(CARRIED_STORAGE_KEY) || '[]');
+    } catch {
+      return [];
+    }
+  });
   const [activeBuffs, setActiveBuffs] = useState<ActiveRunBuffs>(DEFAULT_BUFFS);
 
   // Active Broadcast Run State
@@ -148,6 +153,8 @@ export default function App() {
   const [crtStaticUntilMs, setCrtStaticUntilMs] = useState(0);
 
   const [combat, setCombat] = useState<CombatState | null>(null);
+  const [combatVictory, setCombatVictory] = useState<CombatVictorySummary | null>(null);
+  const [paused, setPaused] = useState(false);
   const [deathReason, setDeathReason] = useState('');
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -160,6 +167,20 @@ export default function App() {
       // Ignore storage quota issues
     }
   }, [meta]);
+
+  // Persist carried parts while in Holding Cell
+  useEffect(() => {
+    if (phase === 'TITLE') return;
+    try {
+      if (phase === 'HOLDING_CELL') {
+        localStorage.setItem(CARRIED_STORAGE_KEY, JSON.stringify(carriedParts));
+      } else {
+        localStorage.removeItem(CARRIED_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [phase, carriedParts]);
 
   const toggleMute = () => {
     sfx.muted = !muted;
@@ -208,9 +229,11 @@ export default function App() {
 
   const handleReturnToStash = (idx: number) => {
     const maxSlots = meta.pillars.pocketExpansion ? 4 : 2;
-    if (meta.toiletStash.length >= maxSlots) return;
     const part = carriedParts[idx];
     if (!part) return;
+    if (!part.isJailbreakKey && meta.toiletStash.filter((p) => !p.isJailbreakKey).length >= maxSlots) {
+      return;
+    }
     setCarriedParts((prev) => prev.filter((_, i) => i !== idx));
     setMeta((prev) => ({
       ...prev,
@@ -326,6 +349,8 @@ export default function App() {
     setRunKills(0);
     setRunSevers(0);
     setCombat(null);
+    setCombatVictory(null);
+    setPaused(false);
     setHostLog([
       {
         id: 'init',
@@ -378,8 +403,8 @@ export default function App() {
         def,
         enemyHp: enemy.hp,
         enemyMaxHp: enemy.maxHp,
-        organIntegrity: 100,
-        sealBroken: def.tier < 3,
+        organIntegrity: enemy.organIntegrity ?? 100,
+        sealBroken: enemy.sealBroken || def.tier < 3,
         facing: 'FRONT',
         facingTimerMs: 0,
         enemyPhase: 'IDLE',
@@ -395,6 +420,7 @@ export default function App() {
           ? 'AMBUSHED MID-GRAFT! Weaponless—bare fists & bone shiv only!'
           : 'Read the directional guard & telegraph. Dodge to expose Side/Back!',
         consecutiveSameAngle: 0,
+        openHits: 0,
         weaponless,
         scannerActive: false,
         bleedStacks: 0,
@@ -403,6 +429,7 @@ export default function App() {
         playerHitFlashMs: 0,
         isMiniBoss: Boolean(enemy.isMiniBoss),
       });
+      setPaused(false);
       setPhase('COMBAT');
     },
     [crowdMood, pushHostLine]
@@ -446,6 +473,7 @@ export default function App() {
       if (nextSec <= 0) {
         sfx.buzzer();
         pushHostLine('BUZZER', 'GOING_WILD');
+        setPaused(false);
         setPhase('BUZZER_SMUGGLE');
       } else if (currentGrid.length > 0 && currentEnemies.length === 0) {
         // Safety check
@@ -457,16 +485,18 @@ export default function App() {
   // Step / Move on the Overworld Grid
   const handleStepOrTurn = useCallback(
     (action: 'FWD' | 'BACK' | 'TURN_L' | 'TURN_R' | 'STRAFE_L' | 'STRAFE_R') => {
-      if (phase !== 'EXPLORING' || graftSession) return;
+      if (phase !== 'EXPLORING' || graftSession || paused) return;
 
-      if (action === 'TURN_L') {
+      if (action === 'TURN_L' || action === 'TURN_R') {
         sfx.turn();
-        setPlayerDir((d) => ((d + 3) % 4) as CardinalDir);
-        return;
-      }
-      if (action === 'TURN_R') {
-        sfx.turn();
-        setPlayerDir((d) => ((d + 1) % 4) as CardinalDir);
+        setPlayerDir((d) => ((d + (action === 'TURN_L' ? 3 : 1)) % 4) as CardinalDir);
+        const { updatedEnemies, engagingEnemy } = advanceEnemies(grid, enemies, playerX, playerY);
+        setEnemies(updatedEnemies);
+        if (engagingEnemy) {
+          triggerEncounter(engagingEnemy, false);
+        } else {
+          advanceBroadcastClock(12, grid, updatedEnemies, playerX, playerY);
+        }
         return;
       }
 
@@ -603,6 +633,7 @@ export default function App() {
       maxHp,
       maxStamina,
       meta.pillars.chronoSlip,
+      paused,
       phase,
       playerDir,
       playerX,
@@ -736,6 +767,8 @@ export default function App() {
         bestOvertimeWave: Math.max(prev.bestOvertimeWave, overtimeLevel),
       }));
       setCombat(null);
+      setCombatVictory(null);
+      setPaused(false);
       setPhase('DEATH_SUMMARY');
     },
     [overtimeLevel, runShardsEarned]
@@ -743,7 +776,7 @@ export default function App() {
 
   const handleSwing = useCallback(
     (angle: SwingAngle) => {
-      if (phase !== 'COMBAT' || !combat) return;
+      if (phase !== 'COMBAT' || !combat || paused) return;
       const now = performance.now();
       if (combat.playerActionLockMs > 0) return;
 
@@ -755,6 +788,22 @@ export default function App() {
 
       sfx.swing();
       setStamina((s) => Math.max(0, s - stamCost));
+
+      if (combat.enemyPhase !== 'STUNNED' && (combat.facing === 'FRONT' || combat.openHits <= 0)) {
+        sfx.hitArmor();
+        setCombat((c) =>
+          c
+            ? {
+                ...c,
+                playerActionLockMs: 420,
+                lastSwingAngle: angle,
+                lastSwingTimestamp: now,
+                lastHitResult: 'CLANG! Guard is up. Weave an attack to open it.',
+              }
+            : null
+        );
+        return;
+      }
 
       const slotPart =
         angle === 'TOP'
@@ -835,7 +884,7 @@ export default function App() {
 
       if (nextHp <= 0) {
         // Enemy Defeated!
-        const organPreserved = combat.organIntegrity >= 30;
+        const organPreserved = combat.organIntegrity >= 30 && angle === combat.def.harvestAngle;
         const droppedStandard = MONSTER_PARTS[combat.def.dropPartId];
         const droppedKey =
           combat.def.jailbreakDropId && newSealBroken
@@ -859,14 +908,19 @@ export default function App() {
         // Update Bestiary, XP, Wisdom, and Memory Shards
         const xpGain = combat.def.tier === 3 ? 90 : combat.def.tier === 2 ? 60 : 35;
         const shardGain = combat.def.tier === 3 ? 30 : combat.def.tier === 2 ? 20 : 8;
+        const nextXpTotal = xp + xpGain;
+        const nextWisdom = Math.min(
+          5,
+          1 +
+            Math.floor(nextXpTotal / 65) +
+            (meta.pillars.muscleMemoryGrip ? 1 : 0) +
+            activeBuffs.extraStartingWisdom
+        );
+        const wisdomLeveledUp = nextWisdom > wisdom;
         setRunShardsEarned((s) => s + shardGain);
         setRunKills((k) => k + 1);
-        setXp((prevXp) => {
-          const nextXp = prevXp + xpGain;
-          const nextWisdom = Math.min(5, 1 + Math.floor(nextXp / 65) + (meta.pillars.muscleMemoryGrip ? 1 : 0) + activeBuffs.extraStartingWisdom);
-          setWisdom(nextWisdom);
-          return nextXp;
-        });
+        setXp(nextXpTotal);
+        setWisdom(nextWisdom);
 
         setMeta((prev) => {
           const oldEntry = prev.bestiary[combat.def.id] || {
@@ -893,9 +947,12 @@ export default function App() {
         });
 
         // Commercial Mini-Boss reward
+        let miniBossHeal = 0;
+        let miniBossToolName: string | null = null;
         if (combat.isMiniBoss) {
-          const heal = Math.round(35 * activeBuffs.healingMultiplier);
-          setHp((h) => Math.min(maxHp, h + heal));
+          miniBossHeal = Math.round(35 * activeBuffs.healingMultiplier);
+          miniBossToolName = 'Platinum Quick-Weld';
+          setHp((h) => Math.min(maxHp, h + miniBossHeal));
           setFieldTools((prev) => [
             ...prev,
             {
@@ -908,14 +965,39 @@ export default function App() {
         }
 
         setEnemies((prev) => prev.filter((e) => e.uid !== combat.enemyUid));
+        setCombatVictory({
+          enemyName: combat.def.name,
+          enemyEra: combat.def.era,
+          enemyTier: combat.def.tier,
+          isMiniBoss: combat.isMiniBoss,
+          finishingAngle: angle,
+          finishingElement: element,
+          finishingFacing: combat.facing,
+          harvestAngle: combat.def.harvestAngle,
+          organIntegrity: combat.organIntegrity,
+          organPreserved,
+          sealBroken: newSealBroken,
+          hasJailbreakDrop: Boolean(combat.def.jailbreakDropId),
+          droppedPart: organPreserved ? droppedStandard || null : null,
+          droppedKey: organPreserved ? droppedKey : null,
+          xpGain,
+          shardGain,
+          newWisdom: nextWisdom,
+          wisdomLeveledUp,
+          miniBossHeal,
+          miniBossToolName,
+        });
         setCombat(null);
-        setPhase('EXPLORING');
+        setPaused(false);
+        setPhase('COMBAT_VICTORY');
         return;
       }
 
       // Enemy survives hit -> update phase / stun from Shock or Concussive
       const triggerStun =
-        (element === 'SHOCK' || element === 'CONCUSSIVE') && Math.random() < 0.45;
+        combat.openHits > 0 &&
+        (element === 'SHOCK' || element === 'CONCUSSIVE') &&
+        Math.random() < 0.45;
 
       setCombat((c) => {
         if (!c) return null;
@@ -932,6 +1014,11 @@ export default function App() {
           lastSwingTimestamp: now,
           consecutiveSameAngle: c.lastSwingAngle === angle ? c.consecutiveSameAngle + 1 : 1,
           hitFlashMs: 120,
+          openHits: Math.max(0, c.openHits - 1),
+          organIntegrity:
+            angle === c.def.harvestAngle
+              ? c.organIntegrity
+              : Math.max(0, c.organIntegrity - (meta.pillars.limbPreservation ? 6 : 12)),
           lastHitResult: sealJustBroke
             ? `APEX SEAL SHATTERED! ${totalDmg} dmg — Jailbreak component exposed!`
             : isHarvestHit
@@ -949,76 +1036,113 @@ export default function App() {
       maxHp,
       meta.pillars.limbPreservation,
       meta.pillars.muscleMemoryGrip,
+      paused,
       phase,
       pushHostLine,
       stamina,
       weapon,
       wisdom,
+      xp,
     ]
   );
 
+  const handleDismissCombatVictory = useCallback(() => {
+    setCombatVictory(null);
+    setPhase('EXPLORING');
+  }, []);
+
   const handleDodge = useCallback(
     (dir: 'LEFT' | 'RIGHT') => {
-      if (phase !== 'COMBAT' || !combat || combat.playerActionLockMs > 0) return;
-      if (stamina < 10) return;
+      if (phase !== 'COMBAT' || !combat || paused || combat.playerActionLockMs > 0) return;
+      if (stamina < 10 || combat.playerDodgeTimerMs > 0) return;
 
       sfx.dodge();
       setStamina((s) => Math.max(0, s - 10));
 
-      const punishBonus = meta.pillars.adrenalineHangover ? 350 : 0;
-      const punishWindow = Math.max(600, 1400 + punishBonus - activeBuffs.dodgeRecoveryPenaltyMs);
-
-      const cleanCounterWeave =
-        combat.enemyPhase === 'WINDUP' || combat.enemyPhase === 'STRIKE';
-
       setCombat((c) => {
         if (!c) return null;
-        const nextFacing =
-          cleanCounterWeave && c.enemyPhase === 'STRIKE'
-            ? 'BACK'
-            : cleanCounterWeave
-              ? 'SIDE'
-              : c.facing;
         return {
           ...c,
           playerDodgeDir: dir,
           playerDodgeTimerMs: 420,
-          playerActionLockMs: 180 + Math.round(activeBuffs.dodgeRecoveryPenaltyMs * 0.4),
-          facing: nextFacing,
-          facingTimerMs: cleanCounterWeave ? punishWindow : c.facingTimerMs,
-          lastHitResult: cleanCounterWeave
-            ? `CLEAN WEAVE! Enemy ${nextFacing} exposed for ${(punishWindow / 1000).toFixed(1)}s!`
-            : `Weaved ${dir}. Time your dodge during red telegraph!`,
+          playerActionLockMs: 600 + Math.round(activeBuffs.dodgeRecoveryPenaltyMs * 0.4),
+          lastHitResult: `Weaved ${dir}.`,
         };
       });
     },
-    [activeBuffs.dodgeRecoveryPenaltyMs, combat, meta.pillars.adrenalineHangover, phase, stamina]
+    [activeBuffs.dodgeRecoveryPenaltyMs, combat, paused, phase, stamina]
   );
 
   const handleToggleGuard = useCallback(
     (active: boolean) => {
-      if (phase !== 'COMBAT' || !combat) return;
+      if (phase !== 'COMBAT' || !combat || (active && paused)) return;
       setCombat((c) => (c ? { ...c, playerGuarding: active } : null));
     },
-    [combat, phase]
+    [combat, paused, phase]
   );
 
   const handleEscapeCombat = useCallback(() => {
-    if (phase !== 'COMBAT' || !combat) return;
+    if (phase !== 'COMBAT' || !combat || paused) return;
     if (combat.isMiniBoss) {
       setCombat((c) => (c ? { ...c, lastHitResult: 'Broadcast lock active—cannot retreat from Commercial Mini-Boss!' } : null));
       return;
     }
     sfx.dodge();
-    // Push enemy 1 tile away if possible
+    setEnemies((prev) =>
+      prev.map((e) =>
+        e.uid === combat.enemyUid
+          ? {
+              ...e,
+              hp: combat.enemyHp,
+              organIntegrity: combat.organIntegrity,
+              sealBroken: combat.sealBroken,
+              stunTurns: 3,
+            }
+          : e
+      )
+    );
+    const stepBack = [2, 3, 1, 0]
+      .map((offset) => DIR_VECTORS[((playerDir + offset) % 4) as CardinalDir])
+      .map((vec) => ({ x: playerX + vec.dx, y: playerY + vec.dy }))
+      .find((pos) => {
+        const tile = grid[pos.y]?.[pos.x];
+        return isWalkable(tile) && !enemies.some((e) => e.x === pos.x && e.y === pos.y);
+      });
+    if (stepBack) {
+      setPlayerX(stepBack.x);
+      setPlayerY(stepBack.y);
+    }
+    setBroadcastSeconds((s) => Math.max(0, s - 12));
     setCombat(null);
+    setPaused(false);
     setPhase('EXPLORING');
     pushHostLine('CUSTOM', 'LAUGHING', 'Contestant #404 scrambles backward out of arm’s reach!');
-  }, [combat, phase, pushHostLine]);
+  }, [combat, enemies, grid, paused, phase, playerDir, playerX, playerY, pushHostLine]);
+
+  const togglePauseMenu = useCallback(() => {
+    if (phase !== 'EXPLORING' && phase !== 'COMBAT') return;
+    setPaused((prev) => {
+      const next = !prev;
+      if (next) {
+        setCombat((c) => (c ? { ...c, playerGuarding: false } : null));
+      }
+      return next;
+    });
+  }, [phase]);
 
   // Keyboard Controls
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.key === 'Escape' || e.key === 'p' || e.key === 'P') && (phase === 'EXPLORING' || phase === 'COMBAT')) {
+        if (!e.repeat) {
+          e.preventDefault();
+          togglePauseMenu();
+        }
+        return;
+      }
+
+      if (paused) return;
+
       if (phase === 'EXPLORING') {
         if (graftSession && (e.key === 'g' || e.key === 'G')) {
           e.preventDefault();
@@ -1070,6 +1194,11 @@ export default function App() {
           e.preventDefault();
           handleEscapeCombat();
         }
+      } else if (phase === 'COMBAT_VICTORY') {
+        if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
+          e.preventDefault();
+          handleDismissCombatVictory();
+        }
       }
     };
 
@@ -1088,24 +1217,45 @@ export default function App() {
   }, [
     graftSession,
     handleAdvanceGraftTurn,
+    handleDismissCombatVictory,
     handleDodge,
     handleEscapeCombat,
     handleStepOrTurn,
     handleSwing,
     handleToggleGuard,
+    paused,
     phase,
+    togglePauseMenu,
   ]);
+
+  // Buzzer check while in real-time combat
+  useEffect(() => {
+    if (phase === 'COMBAT' && broadcastSeconds <= 0 && !paused) {
+      setCombat(null);
+      setPaused(false);
+      sfx.buzzer();
+      pushHostLine('BUZZER', 'GOING_WILD');
+      setPhase('BUZZER_SMUGGLE');
+    }
+  }, [phase, broadcastSeconds, paused, pushHostLine]);
+
+  const lastFrameTimeRef = useRef(0);
+  const combatClockAccRef = useRef(0);
 
   // Real-Time Broadcast Loop (Spotlights, Drones, Real-Time Punch-Out!! Combat Tick & Canvas Render)
   useEffect(() => {
-    if (phase !== 'EXPLORING' && phase !== 'COMBAT') return;
+    if ((phase !== 'EXPLORING' && phase !== 'COMBAT') || paused) {
+      lastFrameTimeRef.current = 0;
+      return;
+    }
 
     let rafId = 0;
-    let lastTime = performance.now();
+    let lastTime = lastFrameTimeRef.current || performance.now();
 
     const frame = (now: number) => {
-      const dt = Math.min(80, now - lastTime);
+      const dt = Math.max(0, Math.min(80, now - lastTime));
       lastTime = now;
+      lastFrameTimeRef.current = now;
 
       // Update Real-Time Drone visual
       setDroneVisual((prev) => {
@@ -1124,9 +1274,15 @@ export default function App() {
 
       // Real-time Combat AI & DOT tick
       if (phase === 'COMBAT' && combat) {
+        combatClockAccRef.current += dt;
+        if (combatClockAccRef.current >= 1000) {
+          combatClockAccRef.current -= 1000;
+          setBroadcastSeconds((prev) => Math.max(0, prev - 1));
+        }
+
         setCombat((c) => {
           if (!c) return null;
-          let next = { ...c };
+          const next = { ...c };
           next.playerActionLockMs = Math.max(0, next.playerActionLockMs - dt);
           next.hitFlashMs = Math.max(0, next.hitFlashMs - dt);
           next.playerHitFlashMs = Math.max(0, next.playerHitFlashMs - dt);
@@ -1158,12 +1314,20 @@ export default function App() {
               next.enemyPhase = 'STRIKE';
               next.enemyPhaseTimerMs = 240;
 
-              // Check if player dodged or guarded!
-              const dodged = next.playerDodgeDir !== 'NONE';
+              // Check if player dodged away from the attack angle or guarded!
+              const dodged =
+                next.playerDodgeDir !== 'NONE' && next.playerDodgeDir !== next.enemyAttackAngle;
               if (dodged) {
-                next.facing = 'BACK';
-                next.facingTimerMs = 1350 + (meta.pillars.adrenalineHangover ? 350 : 0);
-                next.lastHitResult = 'EVADED! Strike BACK now for massive surgical damage!';
+                next.facing = next.playerDodgeTimerMs > 240 ? 'BACK' : 'SIDE';
+                next.facingTimerMs = Math.max(
+                  600,
+                  1400 +
+                    (meta.pillars.adrenalineHangover ? 350 : 0) -
+                    activeBuffs.dodgeRecoveryPenaltyMs
+                );
+                next.openHits = 3;
+                next.playerActionLockMs = 0;
+                next.lastHitResult = `EVADED! ${next.facing} exposed. Three clean swings!`;
               } else {
                 const rawDmg = next.def.baseDamage + overtimeLevel * 3;
                 const dmg = next.playerGuarding ? Math.max(3, Math.round(rawDmg * 0.35)) : rawDmg;
@@ -1246,6 +1410,7 @@ export default function App() {
     return () => cancelAnimationFrame(rafId);
   }, [
     activeBuffs.crtStaticOnHit,
+    activeBuffs.dodgeRecoveryPenaltyMs,
     activeBuffs.highlightWeakAngles,
     combat,
     crowdMood,
@@ -1260,6 +1425,7 @@ export default function App() {
     meta.bestiary,
     meta.pillars.adrenalineHangover,
     overtimeLevel,
+    paused,
     phase,
     playerDir,
     playerX,
@@ -1271,9 +1437,12 @@ export default function App() {
   // Buzzer Smuggle -> Overtime Transition
   const handleSmugglePartAndContinueOvertime = (partIndex: number | null) => {
     const maxSlots = meta.pillars.pocketExpansion ? 4 : 2;
-    if (partIndex !== null && meta.toiletStash.length < maxSlots) {
+    if (partIndex !== null) {
       const part = carriedParts[partIndex];
-      if (part) {
+      const hasStashRoom =
+        part &&
+        (part.isJailbreakKey || meta.toiletStash.filter((p) => !p.isJailbreakKey).length < maxSlots);
+      if (part && hasStashRoom) {
         setMeta((prev) => ({
           ...prev,
           toiletStash: [...prev.toiletStash, part],
@@ -1309,12 +1478,10 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[#0B0D10] text-[#E6E9EF] flex flex-col">
       {/* Top Broadcast Bar (Clean 3-Zone Header) */}
-      <header className="border-b border-[#262D37] bg-[#101318] px-6 py-3 flex items-center justify-between gap-8">
+      <header className="border-b border-[#262D37] bg-[#101318] px-3 py-3 flex flex-wrap items-center justify-between gap-3">
         <button
           onClick={() => {
-            if (phase === 'TITLE') return;
-            if (phase === 'EXPLORING' || phase === 'COMBAT') return;
-            setPhase('HOLDING_CELL');
+            if (phase === 'HOLDING_CELL') setPhase('HOLDING_CELL');
           }}
           className="font-display text-lg font-bold tracking-wider text-slate-100 whitespace-nowrap shrink-0 cursor-pointer"
         >
@@ -1332,9 +1499,11 @@ export default function App() {
                 ? currentBiomeMeta.name
                 : phase === 'COMBAT'
                   ? 'Adrenaline Snap Duel'
-                  : phase === 'JAILBREAK'
-                    ? 'Signal Hijack'
-                    : 'Studio Feed'}
+                  : phase === 'COMBAT_VICTORY'
+                    ? 'Bout Victory'
+                    : phase === 'JAILBREAK'
+                      ? 'Signal Hijack'
+                      : 'Studio Feed'}
           </span>
           <span className="whitespace-nowrap shrink-0">
             Shards: <strong className="text-amber-400">{meta.memoryShards}</strong>
@@ -1346,15 +1515,21 @@ export default function App() {
             onClick={async () => {
               let htmlContent = '';
               try {
-                const res = await fetch('/prime-time-temporal-meat.html');
+                const res = await fetch('/prime-time-temporal-meat.html', { cache: 'no-store' });
                 if (res.ok && res.headers.get('content-type')?.includes('html')) {
-                  htmlContent = await res.text();
+                  const fetched = await res.text();
+                  if (fetched.length > 100000 && fetched.includes('id="root"')) {
+                    htmlContent = fetched;
+                  }
                 }
               } catch {
                 // Offline standalone fallback
               }
               if (!htmlContent) {
-                htmlContent = '<!doctype html>\n' + document.documentElement.outerHTML;
+                const clone = document.documentElement.cloneNode(true) as HTMLElement;
+                const rootEl = clone.querySelector('#root');
+                if (rootEl) rootEl.innerHTML = '';
+                htmlContent = '<!doctype html>\n' + clone.outerHTML;
               }
               const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
               const url = URL.createObjectURL(blob);
@@ -1364,7 +1539,7 @@ export default function App() {
               document.body.appendChild(a);
               a.click();
               a.remove();
-              URL.revokeObjectURL(url);
+              window.setTimeout(() => URL.revokeObjectURL(url), 5000);
             }}
             className="px-3 py-1.5 bg-[#1C2129] hover:bg-[#262D37] border border-[#2C3440] text-xs font-medium text-amber-400 flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
@@ -1443,6 +1618,7 @@ export default function App() {
                   <button
                     onClick={() => {
                       localStorage.removeItem(STORAGE_KEY);
+                      localStorage.removeItem(CARRIED_STORAGE_KEY);
                       setMeta(INITIAL_META);
                       setCarriedParts([]);
                       resetHoldingCellCycle();
@@ -1458,29 +1634,19 @@ export default function App() {
             <div className="lg:col-span-5 bg-[#13161B] border border-[#262D37] p-8 flex flex-col justify-between gap-6">
               <div className="space-y-4">
                 <h2 className="font-display text-lg font-bold text-slate-100 border-b border-[#262D37] pb-2">
-                  Controls & Broadcast Rules
+                  Broadcast Rules & Tactical Manual
                 </h2>
-                <div className="space-y-3 text-xs font-mono-tabular">
-                  <div className="flex justify-between gap-4">
-                    <span className="text-slate-400">Grid Move / Turn</span>
-                    <span className="text-slate-200">W A S D or Arrow Keys</span>
-                  </div>
-                  <div className="flex justify-between gap-4">
-                    <span className="text-slate-400">Grid Strafe</span>
-                    <span className="text-slate-200">Q / E</span>
-                  </div>
-                  <div className="flex justify-between gap-4">
-                    <span className="text-slate-400">Combat Swing (Y/A/X/B)</span>
-                    <span className="text-slate-200">I / K / J / L or Arrows</span>
-                  </div>
-                  <div className="flex justify-between gap-4">
-                    <span className="text-slate-400">Combat Weave Left/Right</span>
-                    <span className="text-slate-200">A / D</span>
-                  </div>
-                  <div className="flex justify-between gap-4">
-                    <span className="text-slate-400">Guard / Advance Graft</span>
-                    <span className="text-slate-200">Space / G</span>
-                  </div>
+                <div className="space-y-3 text-xs text-slate-300 leading-relaxed">
+                  <p>
+                    <strong className="text-amber-400">20:00 Broadcast Block:</strong> Every grid
+                    step advances patrolling monsters and burns clock seconds. Commercial Break
+                    Mini-Bosses ambush at 15:00, 10:00, and 05:00.
+                  </p>
+                  <p>
+                    <strong className="text-amber-400">Weapon Grafting:</strong> Open the Pause
+                    &amp; Inventory menu anytime during exploration to bolt severed organs onto
+                    your Frankenstein weapon, inspect controls, or pause combat timers.
+                  </p>
                 </div>
               </div>
 
@@ -1514,9 +1680,9 @@ export default function App() {
         )}
 
         {(phase === 'EXPLORING' || phase === 'COMBAT') && (
-          <div className="mx-auto max-w-[1400px] px-4 sm:px-6 py-4 space-y-4">
+          <div className="mx-auto max-w-[1160px] px-3 sm:px-6 pt-3 pb-14 space-y-3">
             {/* Compact Broadcast HUD Strip */}
-            <div className="bg-[#13161B] border border-[#262D37] px-4 py-3 grid grid-cols-2 sm:grid-cols-5 gap-4 items-center">
+            <div className="bg-[#13161B] border border-[#262D37] px-4 py-2.5 grid grid-cols-2 sm:grid-cols-6 gap-3 items-center">
               <div>
                 <div className="text-[11px] text-slate-400">Broadcast Clock</div>
                 <div className="font-mono-tabular text-xl font-bold text-amber-400">
@@ -1568,7 +1734,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="text-right font-mono-tabular text-xs text-slate-300">
+              <div className="font-mono-tabular text-xs text-slate-300">
                 <div>
                   Kills: {runKills} · Severs: {runSevers}
                 </div>
@@ -1576,154 +1742,146 @@ export default function App() {
                   Wisdom Lv.{wisdom} ({xp} XP)
                 </div>
               </div>
+
+              <div className="flex justify-end">
+                <button
+                  onClick={togglePauseMenu}
+                  className="px-3.5 py-2 bg-[#1C2129] hover:bg-[#262D37] border border-amber-500/50 text-xs font-display font-bold text-amber-400 flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {phase === 'COMBAT' ? (
+                    <Pause className="w-3.5 h-3.5" />
+                  ) : (
+                    <Wrench className="w-3.5 h-3.5" />
+                  )}
+                  <span>Pause / Gear</span>
+                  {carriedParts.length + fieldTools.length > 0 && (
+                    <span className="px-1.5 py-0.5 bg-amber-500 text-slate-950 font-mono-tabular text-[10px] leading-none">
+                      {carriedParts.length + fieldTools.length}
+                    </span>
+                  )}
+                </button>
+              </div>
             </div>
 
-            {/* Primary 3-Column Arena Workspace */}
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-              {/* Left Column: Tactical Minimap & Host PA Feed */}
-              <div className="lg:col-span-3 space-y-4 order-2 lg:order-1">
-                <MiniMap
-                  grid={grid}
-                  enemies={enemies}
-                  playerX={playerX}
-                  playerY={playerY}
-                  playerDir={playerDir}
-                />
+            {/* Large Centered 32-bit FOV Viewport */}
+            <div className="relative bg-[#050608] border border-[#2C3440] overflow-hidden">
+              <canvas
+                ref={canvasRef}
+                width={640}
+                height={360}
+                className="w-full h-auto block"
+                style={{ imageRendering: 'pixelated' }}
+              />
+              <div className="crt-scanlines absolute inset-0" />
+              <div className="crt-vignette absolute inset-0" />
 
-                <div className="bg-[#13161B] border border-[#262D37] p-4 space-y-2.5">
-                  <div className="flex items-center gap-2 text-xs font-mono-tabular text-amber-400">
-                    <Radio className="w-3.5 h-3.5" />
-                    <span>Live Broadcast Host PA</span>
+              {/* Translucent Minimap + Exploration Joystick & Strafe Overlay */}
+              {phase === 'EXPLORING' && (
+                <>
+                  <ExplorationOverlay
+                    biomeName={currentBiomeMeta.name}
+                    graftSession={graftSession}
+                    paused={paused}
+                    onMove={handleStepOrTurn}
+                    onAdvanceGraftTurn={handleAdvanceGraftTurn}
+                    onCancelGraft={handleCancelGraft}
+                  />
+                  <div className="absolute top-3 right-3 z-20">
+                    <MiniMap
+                      overlay
+                      grid={grid}
+                      enemies={enemies}
+                      playerX={playerX}
+                      playerY={playerY}
+                      playerDir={playerDir}
+                    />
                   </div>
-                  <div className="space-y-2 max-h-52 overflow-y-auto pr-1">
-                    {hostLog.map((entry) => (
-                      <div
-                        key={entry.id}
-                        className="text-xs text-slate-300 pb-2 border-b border-[#262D37]/60 last:border-b-0 last:pb-0"
-                      >
-                        <span className="font-mono-tabular text-[10px] text-slate-500 mr-1.5">
-                          [{entry.timestamp}]
-                        </span>
+                </>
+              )}
+
+              {/* Virtual Joystick & Attack Diamond Overlay During Combat */}
+              {phase === 'COMBAT' && combat && (
+                <CombatOverlay
+                  combat={combat}
+                  weapon={weapon}
+                  bestiaryRevealed={Boolean(meta.bestiary[combat.def.id]?.weaknessRevealed)}
+                  onSwing={handleSwing}
+                  onDodge={handleDodge}
+                  onToggleGuard={handleToggleGuard}
+                  onEscape={handleEscapeCombat}
+                />
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 24/7 News-Channel Style Audience & Host PA Bottom Ticker */}
+        {(phase === 'EXPLORING' || phase === 'COMBAT') && (
+          <div className="fixed bottom-0 inset-x-0 z-30 border-t border-amber-500/40 bg-[#0A0C10]/95 backdrop-blur-sm h-9 flex items-center overflow-hidden">
+            <div className="bg-amber-500 text-slate-950 px-3 h-full flex items-center gap-2 font-display font-bold text-xs tracking-wider uppercase shrink-0">
+              <span className="w-2 h-2 rounded-full bg-red-600 animate-pulse" />
+              <span>
+                LIVE PA ·{' '}
+                {crowdMood === 'GOING_WILD'
+                  ? 'GOING WILD'
+                  : crowdMood === 'LAUGHING'
+                    ? 'JEERING'
+                    : crowdMood === 'BOOING'
+                      ? 'HOSTILE'
+                      : 'HYPED'}
+              </span>
+            </div>
+            <div className="ticker-wrap flex-1 overflow-hidden">
+              <div className="ticker-track font-mono-tabular text-xs text-slate-200 whitespace-nowrap">
+                {[0, 1].map((dup) => (
+                  <div key={dup} className="flex items-center gap-8 pr-8">
+                    {(hostLog.length > 0
+                      ? hostLog
+                      : [
+                          {
+                            id: 'fallback',
+                            timestamp: '20:00',
+                            text: 'Broadcast live from Arena #404 — fight for ratings!',
+                            mood: 'HYPED' as CrowdMood,
+                          },
+                        ]
+                    ).map((entry) => (
+                      <span key={`${dup}_${entry.id}`} className="inline-flex items-center gap-2">
+                        <span className="text-amber-400">[{entry.timestamp}]</span>
                         <span>{entry.text}</span>
-                      </div>
+                        <span className="text-slate-600">///</span>
+                      </span>
                     ))}
                   </div>
-                </div>
-              </div>
-
-              {/* Center Column: Primary 32-bit Viewport + Controls */}
-              <div className="lg:col-span-6 space-y-4 order-1 lg:order-2">
-                <div className="relative bg-[#050608] border border-[#2C3440] overflow-hidden">
-                  <canvas
-                    ref={canvasRef}
-                    width={640}
-                    height={360}
-                    className="w-full h-auto block"
-                    style={{ imageRendering: 'pixelated' }}
-                  />
-                  <div className="crt-scanlines absolute inset-0" />
-                  <div className="crt-vignette absolute inset-0" />
-                </div>
-
-                {phase === 'EXPLORING' ? (
-                  <div className="bg-[#13161B] border border-[#262D37] p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
-                    <div className="space-y-1 text-center sm:text-left">
-                      <div className="font-display text-sm font-bold text-slate-100">
-                        {currentBiomeMeta.name}
-                      </div>
-                      <p className="text-xs text-slate-400">
-                        Scout through chain-link walls without aggro. Kneel to graft parts on the
-                        right.
-                      </p>
-                    </div>
-
-                    {/* Clickable Step-Grid Movement Pad */}
-                    <div className="grid grid-cols-3 gap-1.5 shrink-0">
-                      <button
-                        disabled={Boolean(graftSession)}
-                        onClick={() => handleStepOrTurn('TURN_L')}
-                        title="Turn Left (A)"
-                        className="w-11 h-10 bg-[#1C2129] hover:bg-[#2A323E] disabled:opacity-40 border border-[#333C4A] flex items-center justify-center cursor-pointer"
-                      >
-                        <RotateCcw className="w-4 h-4" />
-                      </button>
-                      <button
-                        disabled={Boolean(graftSession)}
-                        onClick={() => handleStepOrTurn('FWD')}
-                        title="Step Forward (W)"
-                        className="w-11 h-10 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 flex items-center justify-center cursor-pointer"
-                      >
-                        <ArrowUp className="w-4 h-4" />
-                      </button>
-                      <button
-                        disabled={Boolean(graftSession)}
-                        onClick={() => handleStepOrTurn('TURN_R')}
-                        title="Turn Right (D)"
-                        className="w-11 h-10 bg-[#1C2129] hover:bg-[#2A323E] disabled:opacity-40 border border-[#333C4A] flex items-center justify-center cursor-pointer"
-                      >
-                        <RotateCw className="w-4 h-4" />
-                      </button>
-                      <button
-                        disabled={Boolean(graftSession)}
-                        onClick={() => handleStepOrTurn('STRAFE_L')}
-                        title="Strafe Left (Q)"
-                        className="w-11 h-10 bg-[#1C2129] hover:bg-[#2A323E] disabled:opacity-40 border border-[#333C4A] flex items-center justify-center cursor-pointer"
-                      >
-                        <ArrowLeft className="w-4 h-4" />
-                      </button>
-                      <button
-                        disabled={Boolean(graftSession)}
-                        onClick={() => handleStepOrTurn('BACK')}
-                        title="Step Back (S)"
-                        className="w-11 h-10 bg-[#1C2129] hover:bg-[#2A323E] disabled:opacity-40 border border-[#333C4A] flex items-center justify-center cursor-pointer"
-                      >
-                        <ArrowDown className="w-4 h-4" />
-                      </button>
-                      <button
-                        disabled={Boolean(graftSession)}
-                        onClick={() => handleStepOrTurn('STRAFE_R')}
-                        title="Strafe Right (E)"
-                        className="w-11 h-10 bg-[#1C2129] hover:bg-[#2A323E] disabled:opacity-40 border border-[#333C4A] flex items-center justify-center cursor-pointer"
-                      >
-                        <ArrowRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  combat && (
-                    <CombatControls
-                      combat={combat}
-                      weapon={weapon}
-                      stamina={stamina}
-                      maxStamina={maxStamina}
-                      bestiaryRevealed={Boolean(meta.bestiary[combat.def.id]?.weaknessRevealed)}
-                      onSwing={handleSwing}
-                      onDodge={handleDodge}
-                      onToggleGuard={handleToggleGuard}
-                      onEscape={handleEscapeCombat}
-                    />
-                  )
-                )}
-              </div>
-
-              {/* Right Column: Frankenstein Weapon & Grafting Panel */}
-              <div className="lg:col-span-3 order-3">
-                <FrankensteinWeaponPanel
-                  weapon={weapon}
-                  wisdom={wisdom}
-                  maxUnlockedSlots={maxUnlockedSlots}
-                  inventoryParts={carriedParts}
-                  fieldTools={fieldTools}
-                  graftSession={graftSession}
-                  inCombat={phase === 'COMBAT'}
-                  onStartGraft={handleStartGraft}
-                  onAdvanceGraftTurn={handleAdvanceGraftTurn}
-                  onCancelGraft={handleCancelGraft}
-                  onUseFieldTool={handleUseFieldTool}
-                />
+                ))}
               </div>
             </div>
           </div>
+        )}
+
+        {/* Pause, Weapon Inventory & Controls Manual Modal */}
+        {paused && (phase === 'EXPLORING' || phase === 'COMBAT') && (
+          <PauseMenuModal
+            inCombat={phase === 'COMBAT'}
+            weapon={weapon}
+            wisdom={wisdom}
+            maxUnlockedSlots={maxUnlockedSlots}
+            inventoryParts={carriedParts}
+            fieldTools={fieldTools}
+            graftSession={graftSession}
+            onStartGraft={handleStartGraft}
+            onAdvanceGraftTurn={handleAdvanceGraftTurn}
+            onCancelGraft={handleCancelGraft}
+            onUseFieldTool={handleUseFieldTool}
+            onResume={togglePauseMenu}
+          />
+        )}
+
+        {phase === 'COMBAT_VICTORY' && combatVictory && (
+          <CombatVictoryScreen
+            summary={combatVictory}
+            onContinue={handleDismissCombatVictory}
+          />
         )}
 
         {phase === 'BUZZER_SMUGGLE' && (
@@ -1751,7 +1909,9 @@ export default function App() {
                 ) : (
                   carriedParts.map((part, idx) => {
                     const stashFull =
-                      meta.toiletStash.length >= (meta.pillars.pocketExpansion ? 4 : 2);
+                      !part.isJailbreakKey &&
+                      meta.toiletStash.filter((p) => !p.isJailbreakKey).length >=
+                        (meta.pillars.pocketExpansion ? 4 : 2);
                     return (
                       <div
                         key={`smuggle_${part.id}_${idx}`}

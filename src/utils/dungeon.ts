@@ -295,6 +295,9 @@ export function advanceEnemies(
   let engagingEnemy: GridEnemy | null = null;
 
   const updatedEnemies = enemies.map((enemy) => {
+    if (enemy.stunTurns) {
+      return { ...enemy, stunTurns: enemy.stunTurns - 1 };
+    }
     const def = ENEMY_DEFINITIONS[enemy.defId];
     if (!def) return enemy;
 

@@ -141,7 +141,7 @@ export const HoldingCell: React.FC<HoldingCellProps> = ({
             <div className="flex items-center justify-between text-xs text-slate-400 font-mono-tabular">
               <span>Toilet Pocket-Universe Stash</span>
               <span>
-                {meta.toiletStash.length}/{maxStashSlots} Slots
+                {meta.toiletStash.filter((p) => !p.isJailbreakKey).length}/{maxStashSlots} Slots (keys free)
               </span>
             </div>
             <h2 className="font-display text-lg font-bold text-slate-100">
@@ -199,7 +199,8 @@ export const HoldingCell: React.FC<HoldingCellProps> = ({
                       {part.isJailbreakKey ? 'Jailbreak Key Ready' : 'Ready to eat or carry'}
                     </div>
                   </div>
-                  {meta.toiletStash.length < maxStashSlots && (
+                  {(part.isJailbreakKey ||
+                    meta.toiletStash.filter((p) => !p.isJailbreakKey).length < maxStashSlots) && (
                     <button
                       onClick={() => onReturnToStash(idx)}
                       className="px-2.5 py-1.5 text-xs font-medium bg-[#262D37] hover:bg-[#333C4A] text-slate-200 transition-colors cursor-pointer shrink-0"

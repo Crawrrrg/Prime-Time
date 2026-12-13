@@ -15,6 +15,7 @@ export type GamePhase =
   | 'HOLDING_CELL'
   | 'EXPLORING'
   | 'COMBAT'
+  | 'COMBAT_VICTORY'
   | 'BUZZER_SMUGGLE'
   | 'DEATH_SUMMARY'
   | 'JAILBREAK';
@@ -80,6 +81,9 @@ export interface GridEnemy {
   alerted: boolean;
   stepCounter: number;
   isMiniBoss?: boolean;
+  stunTurns?: number;
+  organIntegrity?: number;
+  sealBroken?: boolean;
 }
 
 export interface GridTile {
@@ -185,6 +189,7 @@ export interface CombatState {
   lastSwingTimestamp: number;
   lastHitResult: string;
   consecutiveSameAngle: number;
+  openHits: number;
   weaponless: boolean;
   scannerActive: boolean;
   bleedStacks: number;
@@ -207,4 +212,27 @@ export interface SponsorDroneVisual {
   y: number;
   label: string;
   timerMs: number;
+}
+
+export interface CombatVictorySummary {
+  enemyName: string;
+  enemyEra: string;
+  enemyTier: 1 | 2 | 3;
+  isMiniBoss: boolean;
+  finishingAngle: SwingAngle;
+  finishingElement: ElementStyle;
+  finishingFacing: EnemyFacing;
+  harvestAngle: SwingAngle;
+  organIntegrity: number;
+  organPreserved: boolean;
+  sealBroken: boolean;
+  hasJailbreakDrop: boolean;
+  droppedPart: MonsterPart | null;
+  droppedKey: MonsterPart | null;
+  xpGain: number;
+  shardGain: number;
+  newWisdom: number;
+  wisdomLeveledUp: boolean;
+  miniBossHeal: number;
+  miniBossToolName: string | null;
 }
